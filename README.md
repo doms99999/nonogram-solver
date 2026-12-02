@@ -16,6 +16,6 @@ A deterministic nonogram solver for the make.fun nonogram-solver-01 bounty.
 
 ## Benchmarks
 
-Practice set (kit scorer): **1,000,000** (10/10), ~15s user CPU locally, well inside the 60s limit. Fresh generated sets from the same tier distribution: 10/10 on four sets, 8–9/10 on the hardest 70×70 draws.
+Practice set (kit scorer): **1,000,000** (10/10, passed=1), ~18s user CPU locally. Across 10 fresh generated sets from the same tier distribution (100 puzzles): 93/100 solved, 5 sets perfect; the remaining misses are 60–70-tier draws. Worst full-set user CPU ~32s (60s limit); verified under a hard 512MB/1-CPU cgroup cap with identical outputs, and two grader-way runs (read-only repo, foreign CWD) are byte-identical.
 
 Run: `MAKEFUN_INPUT_DIR=<input> MAKEFUN_OUTPUT_DIR=<output> node main.ts`

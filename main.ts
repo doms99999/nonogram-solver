@@ -4,6 +4,7 @@ const U = 0, F = 1, E = 2;
 function parsePuzzle(text) {
   const ls = text.split('\n').map(s => s.trim()).filter(s => s.length > 0);
   const [W, H] = ls[0].split(/\s+/).map(Number);
+  if (!(W >= 1 && H >= 1 && W <= 500 && H <= 500)) throw new Error('bad dims');
   const pc = s => { const a = s.split(/\s+/).map(Number); return a.length === 1 && a[0] === 0 ? [] : a; };
   const rows = [], cols = [];
   for (let i = 0; i < H; i++) rows.push(pc(ls[1 + i]));
@@ -41,7 +42,7 @@ class Solver {
     for (let c = 0; c < p.W; c++) { const cl = new Int32Array(p.H); for (let i = 0; i < p.H; i++) cl[i] = i * p.W + c; this.lines.push(buildLine(cl, p.cols[c])); }
     this.grid = new Int8Array(this.N); this.baseGrid = null;
     this.work = 0; this.cap = 0; this.solvedFlag = false; this.dead = false; this.started = false;
-    this.stack = []; this.flips = 0; this.attempt = 0; this.coreIters = 0;
+    this.stack = []; this.flips = 0; this.attempt = 0; this.coreIters = 0; this.coreOuts = 0; this.deepTried = false;
     this.params = [{ thr: 0.999, batchPct: 0.04, alpha: 0.55 }, { thr: 0.9995, batchPct: 0.02, alpha: 0.5 }, { thr: 0.995, batchPct: 0.06, alpha: 0.6 }, { thr: 0.9999, batchPct: 0.01, alpha: 0.45 }];
     this.belief = new Float64Array(this.N).fill(0.5);
     this.mR = new Float64Array(this.N).fill(0.5); this.mC = new Float64Array(this.N).fill(0.5);
@@ -233,29 +234,27 @@ class Solver {
         else if (jitter === 0) { this.mR[i] = 0.5; this.mC[i] = 0.5; }
         else { const h = (((i * 2654435761 + jitter * 40503) >>> 0) % 1000) / 1000; this.mR[i] = 0.4 + 0.2 * h; this.mC[i] = 0.6 - 0.2 * h; }
       }
-      for (let sweep = 0; sweep < 120; sweep++) {
+      const NL = this.lines.length, inq = new Uint8Array(NL), queue = [];
+      for (let l = 0; l < NL; l++) { inq[l] = 1; queue.push(l); }
+      let head = 0, updates = 0;
+      const maxUpdates = NL * 160;
+      while (head < queue.length && updates < maxUpdates) {
         if (this.work > this.cap) return false;
-        let maxDelta = 0;
-        for (let pass = 0; pass < 2; pass++) {
-          const from = pass === 0 ? 0 : H, to = pass === 0 ? H : this.lines.length;
-          for (let li = from; li < to; li++) {
-            const line = this.lines[li], mIn = li < H ? this.mC : this.mR, mOut = li < H ? this.mR : this.mC;
-            for (let i = 0; i < line.L; i++) this.pin[i] = mIn[line.cells[i]];
-            if (!this.lineDP(line, grid, 1)) return false;
-            for (let i = 0; i < line.L; i++) {
-              const c = line.cells[i];
-              if (grid[c] !== U) continue;
-              let mg = this.marg[i]; mg = mg < EPS ? EPS : mg > 1 - EPS ? 1 - EPS : mg;
-              let inn = mIn[c]; inn = inn < EPS ? EPS : inn > 1 - EPS ? 1 - EPS : inn;
-              const odds = (mg / (1 - mg)) / (inn / (1 - inn)), raw = odds / (1 + odds), old = mOut[c];
-              let nv = alpha * raw + (1 - alpha) * old;
-              nv = nv < EPS ? EPS : nv > 1 - EPS ? 1 - EPS : nv;
-              const d = Math.abs(nv - old); if (d > maxDelta) maxDelta = d;
-              mOut[c] = nv;
-            }
-          }
+        const li = queue[head++]; inq[li] = 0; updates++;
+        const line = this.lines[li], mIn = li < H ? this.mC : this.mR, mOut = li < H ? this.mR : this.mC;
+        for (let i = 0; i < line.L; i++) this.pin[i] = mIn[line.cells[i]];
+        if (!this.lineDP(line, grid, 1)) return false;
+        for (let i = 0; i < line.L; i++) {
+          const c = line.cells[i];
+          if (grid[c] !== U) continue;
+          let mg = this.marg[i]; mg = mg < EPS ? EPS : mg > 1 - EPS ? 1 - EPS : mg;
+          let inn = mIn[c]; inn = inn < EPS ? EPS : inn > 1 - EPS ? 1 - EPS : inn;
+          const odds = (mg / (1 - mg)) / (inn / (1 - inn)), raw = odds / (1 + odds), old = mOut[c];
+          let nv = alpha * raw + (1 - alpha) * old;
+          nv = nv < EPS ? EPS : nv > 1 - EPS ? 1 - EPS : nv;
+          mOut[c] = nv;
+          if (Math.abs(nv - old) > 5e-5) { const nl = li < H ? H + (c % this.p.W) : (c / this.p.W) | 0; if (!inq[nl]) { inq[nl] = 1; queue.push(nl); } }
         }
-        if (maxDelta < 1e-4) break;
       }
       this.computeBeliefs(grid);
       beliefs.push(this.belief.slice());
@@ -368,7 +367,7 @@ class Solver {
       for (let c = 0; c < this.N; c++) if (grid[c] === U) cand.push(c);
       cand.sort((a, b) => this.dfsAct[b] - this.dfsAct[a]);
       let forcedAny = false;
-      for (const c of cand.slice(0, 6)) {
+      for (const c of cand.slice(0, 12)) {
         if (this.work > sliceEnd) return 'out';
         if (grid[c] !== U) continue;
         let forcedVal = U;
@@ -400,7 +399,7 @@ class Solver {
       if (unk === 0) {
         if (this.verify(grid)) { this.grid.set(grid); this.solvedFlag = true; return true; }
         st = 'contradiction';
-      } else if (sinceProbe >= 120) {
+      } else if (sinceProbe >= 60) {
         sinceProbe = 0;
         const pst = probeTop();
         if (pst === 'out') return false;
@@ -459,9 +458,9 @@ class Solver {
         if (u > 0 && u < bestU) { bestU = u; bestLine = line; }
       }
       if (bestLine && bestU <= 40) {
-        const cnt = this.countPlacements(bestLine, grid, 9);
+        const cnt = this.countPlacements(bestLine, grid, 13);
         if (cnt === 0) { st = 'contradiction'; continue; }
-        if (cnt > 8) bestLine = null;
+        if (cnt > 12) bestLine = null;
       } else bestLine = null;
       if (this.work > sliceEnd) return false;
       let options;
@@ -469,7 +468,7 @@ class Solver {
         const li = this.lines.indexOf(bestLine);
         let pls;
         if (plcVer[li] === lineVer[li]) pls = plcCache[li];
-        else { pls = this.placements(bestLine, grid, 8); plcVer[li] = lineVer[li]; plcCache[li] = pls; }
+        else { pls = this.placements(bestLine, grid, 12); plcVer[li] = lineVer[li]; plcCache[li] = pls; }
         if (pls && pls.length) {
           const score = pl => { let s = 0; for (let i = 0; i < bestLine.L; i++) { const b = this.baseBelief[bestLine.cells[i]]; s += pl[i] === F ? Math.log(Math.max(b, 1e-9)) : Math.log(Math.max(1 - b, 1e-9)); } return s; };
           pls.sort((a, b) => score(b) - score(a));
@@ -531,8 +530,9 @@ class Solver {
   }
   restart() {
     this.attempt++;
+    if (this.attempt > 24) { this.dead = true; return; }
     this.stack = [];
-    this.flips = 0; this.coreIters = 0;
+    this.flips = 0; this.coreIters = 0; this.coreOuts = 0; this.deepTried = false;
     this.grid.set(this.baseGrid);
     this.pendingDirty = null;
     this.coreCdcl = null; this.coreSnap = null;
@@ -608,10 +608,17 @@ class Solver {
     return out;
   }
   buildCNFauto(grid) {
-    const { W, H } = this.p, allLits = [], lens = [];
+    const { W, H } = this.p;
+    let litBuf = new Int32Array(1 << 16), litUsed = 0, lenBuf = new Int32Array(1 << 12), lenUsed = 0;
     let nVars = W * H;
     const phase = [0], act = [0];
-    const addClause = lits => { if (lits.length) { lens.push(lits.length); for (const l of lits) allLits.push(l); } };
+    const addClause = lits => {
+      if (!lits.length) return;
+      if (lenUsed === lenBuf.length) { const nb = new Int32Array(lenBuf.length * 2); nb.set(lenBuf); lenBuf = nb; }
+      if (litUsed + lits.length > litBuf.length) { const nb = new Int32Array(Math.max(litBuf.length * 2, litUsed + lits.length)); nb.set(litBuf); litBuf = nb; }
+      lenBuf[lenUsed++] = lits.length;
+      for (const l of lits) litBuf[litUsed++] = l;
+    };
     for (let c = 0; c < W * H; c++) {
       phase.push(this.belief[c] >= 0.5 ? 1 : -1);
       act.push(1 + 5000 * Math.pow(Math.abs(this.belief[c] - 0.5), 6));
@@ -638,7 +645,17 @@ class Solver {
         const vars = [];
         for (let s = sLo[i]; s <= sHi[i]; s++) vars.push(aVar[i][s]);
         addClause(vars);
-        for (let a = 0; a < vars.length; a++) for (let b = a + 1; b < vars.length; b++) addClause([-vars[a], -vars[b]]);
+        if (vars.length > 1) {
+          const aux = [];
+          for (let a = 0; a < vars.length - 1; a++) { const v = ++nVars; aux.push(v); phase[v] = -1; act[v] = 0.3; }
+          addClause([-vars[0], aux[0]]);
+          addClause([-vars[vars.length - 1], -aux[aux.length - 1]]);
+          for (let a = 1; a < vars.length - 1; a++) {
+            addClause([-vars[a], aux[a]]);
+            addClause([-aux[a - 1], aux[a]]);
+            addClause([-vars[a], -aux[a - 1]]);
+          }
+        }
       }
       for (let i = 0; i < L; i++) {
         const x = cells[i] + 1, preds = new Map();
@@ -657,18 +674,26 @@ class Solver {
       for (let s = sLo[L]; s <= sHi[L]; s++) if (accept[s]) accVars.push(aVar[L][s]);
       addClause(accVars);
     }
-    this.work += lens.length * 2 + (allLits.length >> 1);
-    return { nVars, allLits, lens, phase: Int8Array.from(phase), act: Float64Array.from(act) };
+    this.work += lenUsed * 2 + (litUsed >> 1);
+    return { nVars, allLits: litBuf.slice(0, litUsed), lens: lenBuf.slice(0, lenUsed), phase: Int8Array.from(phase), act: Float64Array.from(act) };
   }
   cdclCoreFinish() {
     if (!this.coreCdcl || !this.coreSnap || this.coreSnap.some((v, i) => v !== this.grid[i])) {
-      this.coreCdcl = null;
       const { nVars, allLits, lens, phase, act } = this.buildCNFauto(this.grid);
-      this.coreCdcl = new CDCL(nVars, allLits, lens, phase, act, this.N);
+      if (!this.coreCdcl) this.coreCdcl = new CDCL(nVars, allLits, lens, phase, act, this.N);
+      else this.coreCdcl.reset(nVars, allLits, lens, phase, act);
       this.coreSnap = this.grid.slice();
     }
     const ucd = this.coreCdcl, bp0 = ucd.props, bc0 = ucd.conflicts;
-    const res = ucd.solve(bc0 + 30000, bp0 + 4_000_000);
+    let confCap = 30000, propCap = 4_000_000;
+    if (this.coreOuts >= 2) { confCap = 240000; propCap = 32_000_000; }
+    if (!this.deepTried && this.coreIters > 150) {
+      this.deepTried = true;
+      confCap = 2_000_000;
+      propCap = Math.max(4_000_000, Math.floor((this.cap - this.work) / 12));
+    }
+    const res = ucd.solve(bc0 + confCap, bp0 + propCap);
+    if (res === null) this.coreOuts = (this.coreOuts || 0) + 1; else this.coreOuts = 0;
     this.work += (ucd.props - bp0) * 10 + (ucd.conflicts - bc0) * 200;
     if (res === true) {
       for (let c = 0; c < this.N; c++) this.grid[c] = ucd.assign[c + 1] === 1 ? F : E;
@@ -697,7 +722,7 @@ class Solver {
       seenC.add(c);
       coreClause.push(flipState.get(c) ? -(c + 1) : c + 1);
     }
-    if (!coreClause.length) return 'exhausted';
+    if (!coreClause.length) { if (!this.stack.length) this.dead = true; return 'exhausted'; }
     const coreKey = coreClause.slice().sort((a, b) => a - b).join(',');
     if (coreKey === this.lastCoreKey) return 'exhausted';
     this.lastCoreKey = coreKey;
@@ -706,8 +731,9 @@ class Solver {
     const dci = dec.addLearnt(coreClause, 0);
     if (coreClause.length === 1) dec.enqueue(coreClause[0], dci);
     for (const l of coreClause) dec.bump(Math.abs(l));
-    const dres = dec.solve(dec.conflicts + 20000, dec.props + 2_000_000);
-    this.work += 200_000;
+    const dp0 = dec.props, dc0 = dec.conflicts;
+    const dres = dec.solve(dc0 + 20000, dp0 + 2_000_000);
+    this.work += (dec.props - dp0) * 10 + (dec.conflicts - dc0) * 200;
     if (dres !== true) return 'exhausted';
     const flipSet = new Set();
     for (const e of this.stack) if (dec.assign[e.cell + 1] === 1) flipSet.add(e.cell);
@@ -768,6 +794,7 @@ class Solver {
   }
   decimate(sliceEnd) {
     for (;;) {
+      if (this.dead) return false;
       if (this.work > sliceEnd) return false;
       if (this.solvedFlag) return true;
       let seed = null;
@@ -794,7 +821,7 @@ class Solver {
         }
       }
       if (this.beliefsFresh) this.beliefsFresh = false;
-      else if (!this.bp(this.grid, seed, this.lines.length * (this.stack.length === 0 ? 60 : 10))) {
+      else if (!this.bp(this.grid, seed, this.lines.length * (this.stack.length === 0 ? 30 : 6))) {
         if (this.work > sliceEnd) return false;
         if (!this.backtrack()) { this.restart(); if (this.dead) return false; }
         continue;
@@ -845,6 +872,13 @@ class Solver {
       } else {
         for (const i of unk) { const b = this.belief[i]; if (b >= 0.9995 || b <= 0.0005) batch.push([i, b >= 0.5 ? F : E]); }
       }
+      if (batch.length < 12 && unk.length > 12) {
+        const inB = new Set(batch.map(([c]) => c));
+        for (const i of unk) {
+          if (batch.length >= 12) break;
+          if (!inB.has(i)) batch.push([i, this.belief[i] >= 0.5 ? F : E]);
+        }
+      }
       if (!batch.length) batch = [[unk[0], this.belief[unk[0]] >= 0.5 ? F : E]];
       if (unk.length <= 900 && batch.length > 40) batch.length = 40;
       const dirty = new Uint8Array(this.lines.length);
@@ -891,28 +925,41 @@ class Solver {
 }
 class CDCL {
   constructor(nVars, allLits, lens, phaseInit, actInit, nCells) {
-    this.nCells = nCells; this.n = nVars;
-    this.pool = Int32Array.from(allLits);
-    this.cstart = new Int32Array(lens.length); this.clen = Int32Array.from(lens);
+    this.nCells = nCells;
+    this.reset(nVars, allLits, lens, phaseInit, actInit);
+  }
+  reset(nVars, allLits, lens, phaseInit, actInit) {
+    this.n = nVars;
+    const grow = (arr, Ctor, n) => arr && arr.length >= n ? arr : new Ctor(Math.max(n, arr ? arr.length * 2 : 16));
+    this.pool = grow(this.pool, Int32Array, allLits.length);
+    this.pool.set(allLits); this.poolUsed = allLits.length;
+    this.cstart = grow(this.cstart, Int32Array, lens.length);
+    this.clen = grow(this.clen, Int32Array, lens.length);
     let off = 0;
-    for (let i = 0; i < lens.length; i++) { this.cstart[i] = off; off += lens[i]; }
+    for (let i = 0; i < lens.length; i++) { this.cstart[i] = off; this.clen[i] = lens[i]; off += lens[i]; }
     this.nClauses = lens.length;
-    this.learnt = new Array(lens.length).fill(0); this.lbd = new Array(lens.length).fill(0);
-    this.assign = new Int8Array(nVars + 1); this.level = new Int32Array(nVars + 1);
-    this.reason = new Int32Array(nVars + 1).fill(-1);
-    this.trail = []; this.trailLim = []; this.qhead = 0;
-    this.activity = new Float64Array(nVars + 1);
+    if (!this.learnt) { this.learnt = []; this.lbd = []; }
+    this.learnt.length = lens.length; this.learnt.fill(0);
+    this.lbd.length = lens.length; this.lbd.fill(0);
+    this.assign = grow(this.assign, Int8Array, nVars + 1); this.assign.fill(0);
+    this.level = grow(this.level, Int32Array, nVars + 1); this.level.fill(0);
+    this.reason = grow(this.reason, Int32Array, nVars + 1); this.reason.fill(-1);
+    if (!this.trail) { this.trail = []; this.trailLim = []; }
+    this.trail.length = 0; this.trailLim.length = 0; this.qhead = 0;
+    this.activity = grow(this.activity, Float64Array, nVars + 1);
     for (let v = 1; v <= nVars; v++) this.activity[v] = actInit[v];
-    this.phase = new Int8Array(nVars + 1);
+    this.phase = grow(this.phase, Int8Array, nVars + 1);
     for (let v = 1; v <= nVars; v++) this.phase[v] = phaseInit[v];
     this.varInc = 1;
-    this.watchers = new Array(2 * (nVars + 1));
-    for (let i = 0; i < this.watchers.length; i++) this.watchers[i] = [];
-    this.binImp = new Array(2 * (nVars + 1));
-    for (let i = 0; i < this.binImp.length; i++) this.binImp[i] = [];
+    this.seen = new Uint8Array(nVars + 1);
+    this.lastConfl = undefined;
+    if (!this.watchers || this.watchers.length < 2 * (nVars + 1)) { this.watchers = new Array(2 * (nVars + 1)); this.binImp = new Array(2 * (nVars + 1)); }
+    for (let i = 0; i < 2 * (nVars + 1); i++) { if (this.watchers[i]) this.watchers[i].length = 0; if (this.binImp[i]) this.binImp[i].length = 0; }
     for (let ci = 0; ci < this.nClauses; ci++) this.attach(ci);
-    this.heapC = []; this.posC = new Int32Array(nVars + 1).fill(-1);
-    this.heapA = []; this.posA = new Int32Array(nVars + 1).fill(-1);
+    if (!this.heapC) { this.heapC = []; this.heapA = []; }
+    this.heapC.length = 0; this.heapA.length = 0;
+    this.posC = grow(this.posC, Int32Array, nVars + 1); this.posC.fill(-1);
+    this.posA = grow(this.posA, Int32Array, nVars + 1); this.posA.fill(-1);
     for (let v = 1; v <= nVars; v++) this.heapPush(v);
     this.conflicts = 0; this.props = 0; this.ok = true;
     for (let ci = 0; ci < this.nClauses; ci++) if (this.clen[ci] === 1) { if (!this.enqueue(this.pool[this.cstart[ci]], ci)) this.ok = false; }
@@ -923,17 +970,18 @@ class CDCL {
     const st = this.cstart[ci], len = this.clen[ci];
     if (len === 1) return;
     const c0 = this.pool[st], c1 = this.pool[st + 1];
-    if (len === 2) { this.binImp[this.widx(-c0)].push(c1, ci); this.binImp[this.widx(-c1)].push(c0, ci); return; }
-    this.watchers[this.widx(c0)].push(ci, c1);
-    this.watchers[this.widx(c1)].push(ci, c0);
+    if (len === 2) { (this.binImp[this.widx(-c0)] ||= []).push(c1, ci); (this.binImp[this.widx(-c1)] ||= []).push(c0, ci); return; }
+    (this.watchers[this.widx(c0)] ||= []).push(ci, c1);
+    (this.watchers[this.widx(c1)] ||= []).push(ci, c0);
   }
   addLearnt(lits, lbd) {
+    if (this.poolUsed > 10_000_000) this.reduceDB();
     const ci = this.nClauses++;
     if (ci >= this.cstart.length) {
       const ns = new Int32Array(Math.max(16, this.cstart.length * 2)); ns.set(this.cstart); this.cstart = ns;
       const nl = new Int32Array(Math.max(16, this.clen.length * 2)); nl.set(this.clen); this.clen = nl;
     }
-    const need = (this.poolUsed || (this.poolUsed = this.pool.length)) + lits.length;
+    const need = this.poolUsed + lits.length;
     if (need > this.pool.length) { const np = new Int32Array(Math.max(this.pool.length * 2, need)); np.set(this.pool); this.pool = np; }
     this.cstart[ci] = this.poolUsed; this.clen[ci] = lits.length;
     for (let t = 0; t < lits.length; t++) this.pool[this.poolUsed + t] = lits[t];
@@ -955,12 +1003,13 @@ class CDCL {
       const p = this.trail[this.qhead++];
       this.props++;
       const bins = this.binImp[this.widx(p)];
-      for (let bi = 0; bi < bins.length; bi += 2) {
+      if (bins) for (let bi = 0; bi < bins.length; bi += 2) {
         const q = bins[bi], ci = bins[bi + 1], qv = assign[q > 0 ? q : -q];
         if (qv === 0) { if (!this.enqueue(q, ci)) { this.qhead = this.trail.length; return ci; } }
         else if ((q > 0) !== (qv === 1)) { this.qhead = this.trail.length; return ci; }
       }
       const ws = this.watchers[this.widx(-p)];
+      if (!ws) continue;
       let i = 0, j = 0;
       while (i < ws.length) {
         const ci = ws[i], blocker = ws[i + 1], bv = assign[blocker > 0 ? blocker : -blocker];
@@ -972,7 +1021,7 @@ class CDCL {
         let found = false;
         for (let t = 2; t < len; t++) {
           const lt = pool[st + t], lv = assign[lt > 0 ? lt : -lt];
-          if (lv === 0 || (lt > 0) === (lv === 1)) { pool[st + 1] = lt; pool[st + t] = -p; this.watchers[this.widx(lt)].push(ci, c0); found = true; break; }
+          if (lv === 0 || (lt > 0) === (lv === 1)) { pool[st + 1] = lt; pool[st + t] = -p; (this.watchers[this.widx(lt)] ||= []).push(ci, c0); found = true; break; }
         }
         if (found) { i += 2; continue; }
         ws[j] = ci; ws[j + 1] = c0; j += 2; i += 2;
@@ -1134,31 +1183,33 @@ class CDCL {
   reduceDB() {
     const locked = new Set();
     for (let v = 1; v <= this.n; v++) if (this.assign[v] !== 0 && this.reason[v] >= 0) locked.add(this.reason[v]);
-    const cand = [], lbdThr = this.nClauses > 30000 ? 2 : 4;
-    for (let i = 0; i < this.nClauses; i++) if (this.learnt[i] && this.clen[i] > 2 && this.lbd[i] > lbdThr && !locked.has(i)) cand.push(i);
+    const cand = [], lbdThr = this.nClauses > 15000 ? 2 : 4;
+    for (let i = 0; i < this.nClauses; i++) if (this.learnt[i] && this.clen[i] >= 2 && this.lbd[i] > lbdThr && !locked.has(i)) cand.push(i);
     cand.sort((a, b) => this.clen[b] - this.clen[a]);
     const remove = new Set(cand.slice(0, Math.floor(cand.length / 2)));
     if (!remove.size) return;
     const remap = new Int32Array(this.nClauses).fill(-1);
-    const newPool = [], newStart = [], newLen = [], newLearnt = [], newLbd = [];
+    const newPool = new Int32Array(this.poolUsed), newStart = new Int32Array(this.nClauses), newLen = new Int32Array(this.nClauses);
+    const newLearnt = new Array(this.nClauses), newLbd = new Array(this.nClauses);
+    let np = 0, nc = 0;
     for (let i = 0; i < this.nClauses; i++) {
       if (remove.has(i)) continue;
-      remap[i] = newStart.length;
-      newStart.push(newPool.length); newLen.push(this.clen[i]);
-      for (let t = 0; t < this.clen[i]; t++) newPool.push(this.pool[this.cstart[i] + t]);
-      newLearnt.push(this.learnt[i]); newLbd.push(this.lbd[i]);
+      remap[i] = nc;
+      newStart[nc] = np; newLen[nc] = this.clen[i];
+      for (let t = 0; t < this.clen[i]; t++) newPool[np++] = this.pool[this.cstart[i] + t];
+      newLearnt[nc] = this.learnt[i]; newLbd[nc] = this.lbd[i]; nc++;
     }
-    this.pool = Int32Array.from(newPool); this.poolUsed = this.pool.length;
-    this.cstart = Int32Array.from(newStart); this.clen = Int32Array.from(newLen);
-    this.nClauses = newStart.length; this.learnt = newLearnt; this.lbd = newLbd;
+    this.pool = newPool; this.poolUsed = np;
+    this.cstart = newStart; this.clen = newLen;
+    this.nClauses = nc; newLearnt.length = nc; newLbd.length = nc; this.learnt = newLearnt; this.lbd = newLbd;
     for (let v = 1; v <= this.n; v++) if (this.reason[v] >= 0) this.reason[v] = remap[this.reason[v]];
-    for (let i = 0; i < this.watchers.length; i++) this.watchers[i].length = 0;
-    for (let i = 0; i < this.binImp.length; i++) this.binImp[i].length = 0;
+    for (let i = 0; i < this.watchers.length; i++) if (this.watchers[i]) this.watchers[i].length = 0;
+    for (let i = 0; i < this.binImp.length; i++) if (this.binImp[i]) this.binImp[i].length = 0;
     for (let ci = 0; ci < this.nClauses; ci++) this.attach(ci);
   }
   solve(maxConflicts, maxProps = Infinity) {
     if (!this.ok) return false;
-    let restart = 1, budget = this.luby(restart) * 100, since = 0, reduceAt = 3000;
+    let restart = 1, budget = this.luby(restart) * 100, since = 0, reduceAt = 1500;
     const lbdQ = new Float64Array(50);
     let lbdQHead = 0, lbdQCount = 0, lbdQSum = 0, lbdSumAll = 0;
     for (;;) {
@@ -1175,7 +1226,7 @@ class CDCL {
         if (lbdQCount === 50) lbdQSum -= lbdQ[lbdQHead]; else lbdQCount++;
         lbdQ[lbdQHead] = lbd; lbdQSum += lbd; lbdQHead = (lbdQHead + 1) % 50;
         if (this.conflicts >= maxConflicts || this.props >= maxProps) return null;
-        if (this.conflicts >= reduceAt) { this.reduceDB(); reduceAt = this.conflicts + 3000; }
+        if (this.conflicts >= reduceAt) { this.reduceDB(); reduceAt = this.conflicts + 1500; }
         const glucoseRestart = since >= 50 && lbdQCount === 50 && (lbdQSum / 50) > (lbdSumAll / this.conflicts) * 1.2;
         if (glucoseRestart || since >= budget * 4) {
           this.cancelUntil(0); restart++; budget = this.luby(restart) * 100; since = 0;
@@ -1200,7 +1251,7 @@ function gridText(p, grid) {
   }
   return out;
 }
-const TOTAL_WORK = 900_000_000;
+const TOTAL_WORK = 1_150_000_000;
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 let ids = [];
@@ -1213,9 +1264,10 @@ for (const id of ids) {
   } catch {
     try {
       const lines = readFileSync(join(inDir, id, 'puzzle.txt'), 'utf8').split('\n');
-      const [W, H] = lines[0].split(/\s+/).map(Number);
+      const [W0, H0] = lines[0].split(/\s+/).map(Number);
+      const W = Math.min(Math.max(W0 | 0, 0), 100), H = Math.min(Math.max(H0 | 0, 0), 100);
       mkdirSync(join(outDir, id), { recursive: true });
-      writeFileSync(join(outDir, id, 'solution.txt'), Array.from({ length: H }, () => '.'.repeat(W)).join('\n') + '\n');
+      writeFileSync(join(outDir, id, 'solution.txt'), W > 0 && H > 0 && W * H <= 8000 ? Array.from({ length: H }, () => '.'.repeat(W)).join('\n') + '\n' : '.\n');
     } catch {}
   }
 }
@@ -1226,11 +1278,12 @@ for (let pass = 0; pass < 12; pass++) {
   const unsolved = runners.filter(r => !r.s.solvedFlag && !r.s.dead);
   if (!unsolved.length) break;
   for (const r of unsolved) {
-    const share = pass === 0 ? TOTAL_WORK * weights[runners.indexOf(r)] / wSum : (TOTAL_WORK - spent) / unsolved.length;
+    const share = pass === 0 ? TOTAL_WORK * weights[runners.indexOf(r)] / wSum : Math.min((TOTAL_WORK - spent) / unsolved.length, TOTAL_WORK * 0.35);
     const cap = r.s.work + Math.max(share, 5_000_000);
     const before = r.s.work;
     try { r.s.solve(Math.min(cap, r.s.work + (TOTAL_WORK - spent))); } catch { r.s.dead = true; }
-    if (r.s.solvedFlag || r.s.dead) { r.s.coreCdcl = null; r.s.decCdcl = null; }
+    r.s.coreCdcl = null; r.s.coreSnap = null;
+    if (r.s.solvedFlag || r.s.dead) r.s.decCdcl = null;
     spent += r.s.work - before;
     if (spent >= TOTAL_WORK) break;
   }
